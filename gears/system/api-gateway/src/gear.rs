@@ -455,7 +455,7 @@ impl ApiGateway {
         let route_policy = self.build_route_policy_from_specs()?;
 
         // Layers run in reverse registration order (outermost first):
-        // SetRequestId -> PropagateRequestId -> Trace -> push_req_id_to_extensions
+        // RequestDrain -> SetRequestId -> PropagateRequestId -> Trace -> push_req_id_to_extensions
         // -> Timeout -> CORS -> BodyLimit -> MIME validation -> PreAuthThrottling -> ErrorMapping
         // -> Auth -> PlatformGate -> ScopeEnforcement -> PostAuthThrottling -> License -> Router
 
@@ -742,6 +742,10 @@ impl ApiGateway {
             x_request_id,
             crate::middleware::request_id::MakeReqId,
         ));
+
+        // 0) Read on a body an early answer left unfinished (outermost), so that answer
+        // reaches the client before the connection closes.
+        router = middleware::request_drain::apply(router);
 
         Ok((router, throttle_key_pruner))
     }

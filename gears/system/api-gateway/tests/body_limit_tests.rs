@@ -278,6 +278,55 @@ async fn finalize(
     (router, gear.stream_entries)
 }
 
+/// A request body that never yields a byte.
+fn withheld() -> Body {
+    Body::from_stream(stream::pending::<Result<bytes::Bytes, std::io::Error>>())
+}
+
+/// The router's answer, which must not wait for a body the client withholds.
+async fn answer(router: &Router, request: Request) -> axum::response::Response {
+    tokio::time::timeout(Duration::from_secs(5), router.clone().oneshot(request))
+        .await
+        .expect("the answer waited for the request body")
+        .unwrap()
+}
+
+/// Sends `head` and the first bytes of its body, waits for the answer, then keeps sending
+/// the body. Returns the answer's status line once the connection has stayed open for the
+/// rest of the body.
+async fn answer_before_the_body_ends(addr: SocketAddr, head: &str) -> String {
+    let chunk = [b'x'; 16];
+    let mut connection = TcpStream::connect(addr).await.unwrap();
+    connection.write_all(head.as_bytes()).await.unwrap();
+    connection.write_all(&chunk).await.unwrap();
+    let mut answer = Vec::new();
+    let mut buf = [0_u8; 4096];
+    while !answer.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = tokio::time::timeout(Duration::from_secs(5), connection.read(&mut buf))
+            .await
+            .expect("the answer arrives before the body ends")
+            .unwrap();
+        assert!(read > 0, "closed before the answer arrived");
+        answer.extend_from_slice(&buf[..read]);
+    }
+    // A server that closed after answering has done so by now: the next bytes then meet a
+    // reset, and the second write fails.
+    for pause in [300, 100] {
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        connection
+            .write_all(&chunk)
+            .await
+            .expect("the gateway still reads the body after its answer");
+    }
+    let open = tokio::time::timeout(Duration::from_millis(300), connection.read(&mut buf)).await;
+    assert!(
+        open.is_err(),
+        "the connection must stay open while the body arrives: {open:?}"
+    );
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    answer.lines().next().unwrap_or_default().to_owned()
+}
+
 async fn http_request(addr: SocketAddr, framing: &str, body: &str) -> String {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut connection = TcpStream::connect(addr).await.unwrap();
@@ -285,9 +334,26 @@ async fn http_request(addr: SocketAddr, framing: &str, body: &str) -> String {
             "POST /edge/files/v1/one/stream HTTP/1.1\r\nHost: localhost\r\nOrigin: https://panel.example\r\nX-Request-Id: body-limit-test\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n{framing}\r\n\r\n{body}",
         );
         connection.write_all(request.as_bytes()).await.unwrap();
-        let mut response = String::new();
-        connection.read_to_string(&mut response).await.unwrap();
-        response
+        // Read the response by its framing, not to the close: the gateway keeps reading a
+        // body it answered early for a while, so a declared body that never comes holds
+        // the connection open past the answer.
+        let mut response = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            let text = String::from_utf8_lossy(&response);
+            if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                let length: usize = header(headers, "content-length")
+                    .expect("a response with a content-length")
+                    .parse()
+                    .unwrap();
+                if body.len() >= length {
+                    return text.into_owned();
+                }
+            }
+            let read = connection.read(&mut buf).await.unwrap();
+            assert!(read > 0, "closed before the response ended");
+            response.extend_from_slice(&buf[..read]);
+        }
     })
     .await
     .expect("gateway response while the connection remains open")
@@ -384,15 +450,11 @@ async fn transport_limits_scope_by_method_and_path_and_count_streamed_bytes() {
             for known_length in [true, false] {
                 let mut request = Request::builder().method(method).uri(path);
                 let body = if known_length {
-                    // This stream panics if polled. An oversized declared length must
-                    // be rejected before the request can read even one byte.
+                    // An oversized declared length must be refused without waiting for
+                    // even one byte: this body never yields one.
                     request = request.header(http::header::CONTENT_LENGTH, size);
                     if size > limit {
-                        Body::from_stream(stream::poll_fn(
-                            |_| -> std::task::Poll<Option<Result<bytes::Bytes, std::io::Error>>> {
-                                panic!("oversized request polled its body")
-                            },
-                        ))
+                        withheld()
                     } else {
                         Body::from(vec![b'x'; size])
                     }
@@ -401,11 +463,7 @@ async fn transport_limits_scope_by_method_and_path_and_count_streamed_bytes() {
                     Body::from_stream(stream::iter(frames.map(Ok::<_, std::io::Error>)))
                 };
                 let before = stream_entries.load(Ordering::Relaxed);
-                let response = router
-                    .clone()
-                    .oneshot(request.body(body).unwrap())
-                    .await
-                    .unwrap();
+                let response = answer(&router, request.body(body).unwrap()).await;
                 assert_eq!(
                     response.status(),
                     want,
@@ -533,6 +591,40 @@ async fn json_extractor_gets_the_smaller_of_transport_and_extractor_limits() {
 
 /// Auth runs inside the body limit: an unauthenticated caller on a raised route is
 /// refused without its body being read, and an authenticated one gets the raised limit.
+/// The gateway's own refusals come before the handler reads the body. hyper closes a
+/// connection whose body was left unread, and closing with request bytes unread resets
+/// it, which can overtake the answer; the gateway reads on, so the answer arrives intact.
+#[tokio::test]
+async fn early_refusals_keep_reading_the_body_after_the_answer() {
+    let (router, stream_entries) = finalize(
+        "/edge",
+        serde_json::json!({"body_limit_bytes": 1024, "max_body_limit_bytes": 8192}),
+        true,
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    for (token, length, want) in [
+        // Within the route limit, so authentication answers.
+        (None, 4096, "HTTP/1.1 401 "),
+        // Authenticated, over the route limit.
+        (Some(TOKEN), 1 << 20, "HTTP/1.1 413 "),
+    ] {
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let head = format!(
+            "POST /edge/files/v1/one/private HTTP/1.1\r\nHost: localhost\r\n{authorization}\
+             Content-Type: application/octet-stream\r\nContent-Length: {length}\r\n\r\n"
+        );
+        let status = answer_before_the_body_ends(addr, &head).await;
+        assert!(status.starts_with(want), "{status}");
+    }
+    assert_eq!(stream_entries.load(Ordering::Relaxed), 0);
+    server.abort();
+}
+
 #[tokio::test]
 async fn raised_route_keeps_its_limit_with_auth_enabled() {
     let (router, stream_entries) = finalize(
@@ -553,21 +645,14 @@ async fn raised_route_keeps_its_limit_with_auth_enabled() {
             request = request.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
         }
         let reads = want == StatusCode::OK;
+        // A refusal must not wait for the body: this one never yields a byte.
         let body = if reads {
             Body::from(vec![b'x'; size])
         } else {
-            Body::from_stream(stream::poll_fn(
-                |_| -> std::task::Poll<Option<Result<bytes::Bytes, std::io::Error>>> {
-                    panic!("refused request polled its body")
-                },
-            ))
+            withheld()
         };
         let before = stream_entries.load(Ordering::Relaxed);
-        let response = router
-            .clone()
-            .oneshot(request.body(body).unwrap())
-            .await
-            .unwrap();
+        let response = answer(&router, request.body(body).unwrap()).await;
         assert_eq!(response.status(), want, "token {token:?}, {size} bytes");
         assert_eq!(
             stream_entries.load(Ordering::Relaxed) - before,

@@ -1298,18 +1298,19 @@ Enforce platform governance policies, compliance controls, and quality gates acr
 This diagram reflects the **actual middleware stack** from `api-gateway` (see `apply_middleware_stack` in `gears/system/api-gateway/src/lib.rs`).
 
 **Middleware execution order (outermost → innermost):**
-1. Request ID (SetRequestId + PropagateRequestId)
-2. Trace span (tower-http TraceLayer)
-3. Timeout (30s default)
-4. CORS (if enabled)
-5. Body limit
-6. MIME validation
-7. **Rate limiting** (per-route RPS + in-flight semaphore)
-8. Error mapping (converts errors to RFC-9457 Problem)
-9. **Auth** (JWT validation → RBAC check → build SecurityContext with tenant from claims)
-10. Policy engine injection
-11. **License validation** (checks `license_requirement` from OperationSpec)
-12. Router → Handler
+1. Request drain (keeps reading an unfinished HTTP/1 body after an early answer)
+2. Request ID (SetRequestId + PropagateRequestId)
+3. Trace span (tower-http TraceLayer)
+4. Timeout (30s default)
+5. CORS (if enabled)
+6. Body limit
+7. MIME validation
+8. **Rate limiting** (per-route RPS + in-flight semaphore)
+9. Error mapping (converts errors to RFC-9457 Problem)
+10. **Auth** (JWT validation → RBAC check → build SecurityContext with tenant from claims)
+11. Policy engine injection
+12. **License validation** (checks `license_requirement` from OperationSpec)
+13. Router → Handler
 
 ```mermaid
 sequenceDiagram

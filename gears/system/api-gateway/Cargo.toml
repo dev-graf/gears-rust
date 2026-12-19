@@ -72,6 +72,8 @@ secrecy = { workspace = true }
 authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 futures-core = { workspace = true }
 http-body-util = { workspace = true }
+# Paused clock for the request drain's linger window.
+tokio = { workspace = true, features = ["test-util"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }

@@ -90,11 +90,13 @@ The API Gateway applies a Tower middleware stack. Request execution order
 (`gears/system/api-gateway/src/gear.rs`):
 
 ```
-SetRequestId → PropagateRequestId → Trace → push_req_id_to_extensions
+RequestDrain → SetRequestId → PropagateRequestId → Trace → push_req_id_to_extensions
   → Timeout → CORS → BodyLimit → MIME validation → PreAuthThrottling → ErrorMapping
   → Auth → PlatformGate → ScopeEnforcement → PostAuthThrottling → License → Router
 ```
 
+- **RequestDrain** — keeps reading an HTTP/1 request body an answer left unfinished,
+  for a few seconds, so the answer reaches the client before the connection closes.
 - **PreAuthThrottling** — IP-keyed throttling zones; runs before authentication.
 - **ErrorMapping** — `error_mapping_middleware` (`libs/toolkit/src/api/error_layer.rs`)
   is a passthrough kept so the layer stack stays unchanged. Errors are rendered by
